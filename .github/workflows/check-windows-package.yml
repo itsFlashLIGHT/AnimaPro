@@ -1,0 +1,40 @@
+name: Verify Windows release package
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to verify
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Download and run the packaged application and encoder
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid version' }
+          $archive = "AnimaPro-$($env:RELEASE_TAG.Substring(1))-Windows-x64.zip"
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Release asset download failed' }
+          Expand-Archive $archive package
+          $exe = Get-Item 'package/AnimaPro/AnimaPro.exe'
+          $encoder = Join-Path $exe.DirectoryName 'ffmpeg.exe'
+          $frame = New-Object byte[] (128 * 72 * 4)
+          [IO.File]::WriteAllBytes("$pwd/frame.rgba", $frame)
+          & $encoder -v error -f rawvideo -pix_fmt rgba -s 128x72 -r 24 -i frame.rgba -c:v libx264 -pix_fmt yuv420p test.mp4
+          if ($LASTEXITCODE -ne 0 -or (Get-Item test.mp4).Length -lt 100) { throw 'Packaged encoder failed' }
+          $app = Start-Process $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru
+          try {
+            if (!$app.WaitForInputIdle(30000)) { throw 'Application did not initialize' }
+            Start-Sleep -Seconds 2
+            $app.Refresh()
+            if ($app.HasExited -or !$app.Responding -or !$app.MainWindowHandle) { throw 'Application window failed to open' }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
