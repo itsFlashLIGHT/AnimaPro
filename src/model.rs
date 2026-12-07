@@ -35,11 +35,28 @@ pub(crate) struct Asset {
     pub(crate) content: AssetContent,
     pub(crate) elements: Vec<DrawingElement>,
 }
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 pub(crate) enum AssetContent {
     #[default]
     Builtin,
     Drawing,
+    Image(std::sync::Arc<Raster>),
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Raster {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    #[serde(with = "hex::serde")]
+    pub(crate) rgba: Vec<u8>,
+}
+
+impl Raster {
+    pub(crate) fn scene_scale(&self) -> f32 {
+        (640.0 / self.width as f32)
+            .min(360.0 / self.height as f32)
+            .min(1.0)
+    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub(crate) enum Shape {

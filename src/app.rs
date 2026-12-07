@@ -117,9 +117,114 @@ fn palette_swatch(ui: &mut egui::Ui, color: [u8; 4], name: &str, selected: bool)
 }
 
 #[derive(Clone, Copy)]
-enum EditorTransformMode {
-    Resize,
+enum TransformHandle {
+    Resize { opposite: Pos2 },
     Rotate,
+}
+
+struct SelectionFrame {
+    corners: [Pos2; 4],
+    rotation: Pos2,
+    pivot: Pos2,
+}
+
+impl SelectionFrame {
+    fn new(bounds: [f32; 4], tr: Transform, canvas: Rect, factor: f32) -> Self {
+        let pivot = canvas.center() + Vec2::new(tr.x, tr.y) * factor;
+        let [left, top, right, bottom] = bounds;
+        let (sin, cos) = scene::rotation_sin_cos(tr.angle);
+        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]| {
+            pivot + Vec2::new(cos * x - sin * y, sin * x + cos * y) * (factor * tr.scale)
+        });
+        let top_middle = corners[0].lerp(corners[1], 0.5);
+        let normal = Vec2::new(sin, -cos);
+        let outside = top_middle + normal * 20.0;
+        let rotation = if canvas.shrink(5.0).contains(outside) {
+            outside
+        } else {
+            top_middle - normal * 20.0
+        };
+        Self {
+            corners,
+            rotation,
+            pivot,
+        }
+    }
+
+    fn handle(&self, pos: Pos2) -> Option<TransformHandle> {
+        if pos.distance(self.rotation) <= 7.0 {
+            return Some(TransformHandle::Rotate);
+        }
+        let (index, distance) = self
+            .corners
+            .iter()
+            .enumerate()
+            .map(|(i, corner)| (i, corner.distance(pos)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (distance <= 7.0).then(|| TransformHandle::Resize {
+            opposite: self.corners[(index + 2) % 4],
+        })
+    }
+
+    fn paint(&self, painter: &egui::Painter) {
+        let stroke = Stroke::new(2.0, ui_style::ACCENT);
+        painter.add(egui::Shape::closed_line(self.corners.to_vec(), stroke));
+        painter.line_segment(
+            [self.corners[0].lerp(self.corners[1], 0.5), self.rotation],
+            stroke,
+        );
+        for corner in self.corners {
+            let rect = Rect::from_center_size(corner, Vec2::splat(8.0));
+            painter.rect(rect, 1.0, Color32::WHITE, stroke, egui::StrokeKind::Inside);
+        }
+        painter.circle(self.rotation, 4.5, Color32::WHITE, stroke);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SceneHandleDrag {
+    object: Uuid,
+    start: Pos2,
+    pivot: Pos2,
+    initial: Transform,
+    handle: TransformHandle,
+}
+
+impl SceneHandleDrag {
+    fn transform(self, end: Pos2, factor: f32) -> Transform {
+        if end == self.start {
+            return self.initial;
+        }
+        let mut tr = self.initial;
+        match self.handle {
+            TransformHandle::Resize { opposite } => {
+                let ratio = corner_scale(self.start, end, opposite);
+                tr.scale = (tr.scale * ratio).clamp(0.2, 3.0);
+                let delta =
+                    (self.pivot - opposite) * ((tr.scale / self.initial.scale - 1.0) / factor);
+                tr.x += delta.x;
+                tr.y += delta.y;
+            }
+            TransformHandle::Rotate => {
+                let from = self.start - self.pivot;
+                let to = end - self.pivot;
+                if to.length_sq() < 1.0 {
+                    return tr;
+                }
+                let angle = (to.angle() - from.angle()).to_degrees();
+                tr.angle = (tr.angle + angle + 180.0).rem_euclid(360.0) - 180.0;
+            }
+        }
+        tr
+    }
+}
+
+fn corner_scale(start: Pos2, end: Pos2, opposite: Pos2) -> f32 {
+    let diagonal = start - opposite;
+    if diagonal.length_sq() < 0.01 {
+        return 1.0;
+    }
+    (end - opposite).dot(diagonal) / diagonal.length_sq()
 }
 
 fn preview_scale_for(physical_width: f32) -> u32 {
@@ -131,9 +236,40 @@ struct EditorTransformGesture {
     index: usize,
     original: DrawingElement,
     center: Pos2,
-    start_distance: f32,
-    start_angle: f32,
-    mode: EditorTransformMode,
+    start: Pos2,
+    handle: TransformHandle,
+}
+
+impl EditorTransformGesture {
+    fn element_at(&self, end: Pos2) -> DrawingElement {
+        let mut element = self.original.clone();
+        if end == self.start {
+            return element;
+        }
+        match self.handle {
+            TransformHandle::Resize { opposite } => {
+                let scale = corner_scale(self.start, end, opposite).clamp(0.05, 100.0);
+                transform_element(&mut element, scale, 0.0);
+                let delta = (self.center - opposite) * (scale - 1.0);
+                translate_element(&mut element, delta.x, delta.y);
+                let width = match &mut element {
+                    DrawingElement::Line { width, .. }
+                    | DrawingElement::Rect { width, .. }
+                    | DrawingElement::Oval { width, .. }
+                    | DrawingElement::Stroke { width, .. } => width,
+                };
+                *width *= scale;
+            }
+            TransformHandle::Rotate => {
+                let direction = end - self.center;
+                if direction.length_sq() >= 1.0 {
+                    let angle = direction.angle() - (self.start - self.center).angle();
+                    transform_element(&mut element, 1.0, angle.to_degrees());
+                }
+            }
+        }
+        element
+    }
 }
 
 fn c(color: [u8; 4]) -> Color32 {
@@ -388,6 +524,7 @@ pub(crate) struct AnimaApp {
     preview_stamp: Option<(u64, f32, u32)>,
     preview_scale: u32,
     preview_target: (u32, Instant),
+    scene_handle_drag: Option<SceneHandleDrag>,
     drag_offset: Option<Vec2>,
     scene_press: Option<Pos2>,
     recovery: Option<recovery::Recovery>,
@@ -457,6 +594,7 @@ impl AnimaApp {
             preview_stamp: None,
             preview_scale: 1,
             preview_target: (1, Instant::now()),
+            scene_handle_drag: None,
             drag_offset: None,
             scene_press: None,
             recovery: recovery.ok(),
@@ -794,6 +932,52 @@ impl AnimaApp {
             self.sanitize_selection();
         }
     }
+    fn scene_selection_frame(&self, canvas: Rect, factor: f32) -> Option<SelectionFrame> {
+        let object = self.selected_object()?;
+        let asset = self.project.asset(object.asset_id)?;
+        Some(SelectionFrame::new(
+            scene::bounds(asset)?,
+            state_at(object, self.time),
+            canvas,
+            factor,
+        ))
+    }
+
+    fn paint_scene_selection(&self, painter: &egui::Painter, canvas: Rect, factor: f32) {
+        if let Some(object) = self.selected_object() {
+            // Both interpolation modes travel along straight segments between pose positions.
+            let mut points = Vec::new();
+            for pose in &object.poses {
+                let p = canvas.center() + Vec2::new(pose.transform.x, pose.transform.y) * factor;
+                if points.last() != Some(&p) {
+                    points.push(p);
+                }
+            }
+            if points.len() >= 2 {
+                let path = egui::Shape::line(points.clone(), Stroke::new(3.5, Color32::WHITE));
+                painter.add(path);
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    Stroke::new(1.5, ui_style::ACCENT),
+                ));
+                // Dense tracks keep the full path, with markers only at its endpoints.
+                for (index, point) in points.iter().enumerate() {
+                    if points.len() <= 128 || index == 0 || index + 1 == points.len() {
+                        painter.circle(
+                            *point,
+                            3.0,
+                            Color32::WHITE,
+                            Stroke::new(1.5, ui_style::ACCENT),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(frame) = self.scene_selection_frame(canvas, factor) {
+            frame.paint(painter);
+        }
+    }
+
     fn selected_object(&self) -> Option<&SceneObject> {
         self.selected
             .and_then(|id| self.project.objects.iter().find(|o| o.id == id))
@@ -809,21 +993,40 @@ impl AnimaApp {
             .filter(|o| o.asset_id == asset_id)
             .count()
             + 1;
+        let name = format!("{} {}", asset.name, n);
+        self.insert_object(asset_id, name, None, Transform::default());
+    }
+
+    fn insert_object(
+        &mut self,
+        asset_id: Uuid,
+        name: String,
+        new_asset: Option<Asset>,
+        transform: Transform,
+    ) -> bool {
         let id = Uuid::new_v4();
         let object = SceneObject {
             id,
             asset_id,
-            name: format!("{} {}", asset.name, n),
+            name,
             poses: vec![Pose {
                 time: 0.0,
-                transform: Transform::default(),
+                transform,
                 linear: false,
             }],
         };
-        if self.try_edit(|p| p.objects.push(object)) {
+        if self.try_edit(|p| {
+            if let Some(asset) = new_asset {
+                p.assets.push(asset);
+            }
+            p.objects.push(object)
+        }) {
             self.selected = Some(id);
             self.selected_pose = None;
             self.message = "Объект добавлен. Перетащите его на сцене!".into();
+            true
+        } else {
+            false
         }
     }
     fn upsert_pose(&mut self, id: Uuid, tr: Transform) {
@@ -1076,6 +1279,7 @@ impl AnimaApp {
         self.dirty = false;
         self.drag_offset = None;
         self.scene_press = None;
+        self.scene_handle_drag = None;
         self.transaction = None;
         self.selected_pose = None;
     }
@@ -1086,6 +1290,97 @@ impl AnimaApp {
         {
             self.request_action(PendingAction::Open(path));
         }
+    }
+    fn import_images(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.finish_transaction();
+        self.begin_transaction();
+        let mut added = 0;
+        let mut failed = 0;
+        let mut first_error = String::new();
+        for path in paths {
+            let offset = (added % 8) as f32 * 12.0;
+            let transform = Transform {
+                x: offset,
+                y: offset,
+                ..Default::default()
+            };
+            if self.import_image(&path, transform) {
+                added += 1;
+            } else {
+                if failed == 0 {
+                    first_error = format!(
+                        "{} — {}",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        self.message
+                    );
+                }
+                failed += 1;
+            }
+        }
+        self.finish_transaction();
+        self.message = format!("Добавлено изображений: {added}.");
+        if failed > 0 {
+            self.message
+                .push_str(&format!(" Пропущено: {failed}. {first_error}"));
+        }
+    }
+
+    fn import_image(&mut self, path: &std::path::Path, transform: Transform) -> bool {
+        let decoded = (|| -> Result<_, image::ImageError> {
+            let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+            if !matches!(
+                reader.format(),
+                Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+            ) {
+                return Err(std::io::Error::other("Выберите файл PNG или JPEG").into());
+            }
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            reader.limits(limits.clone());
+            use image::ImageDecoder;
+            let mut decoder = reader.into_decoder()?;
+            limits.reserve(decoder.total_bytes())?;
+            decoder.set_limits(limits)?;
+            let orientation = decoder.orientation()?;
+            let mut image = image::DynamicImage::from_decoder(decoder)?;
+            image.apply_orientation(orientation);
+            if image.width() > 1280 || image.height() > 720 {
+                image = image.resize(1280, 720, image::imageops::FilterType::Triangle);
+            }
+            Ok(image.into_rgba8())
+        })();
+        let rgba = match decoded {
+            Ok(image) => image,
+            Err(error) => {
+                self.message = format!("Не удалось вставить изображение: {error}");
+                return false;
+            }
+        };
+        let id = Uuid::new_v4();
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let asset = Asset {
+            id,
+            name: name.clone(),
+            color: [255; 4],
+            kind: Shape::Rectangle,
+            content: AssetContent::Image(
+                crate::model::Raster {
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba: rgba.into_raw(),
+                }
+                .into(),
+            ),
+            elements: Vec::new(),
+        };
+        self.insert_object(id, name, Some(asset), transform)
     }
     fn new_project(&mut self) {
         self.request_action(PendingAction::New);
@@ -1276,7 +1571,7 @@ impl AnimaApp {
                     .show(ui, |ui| {
                         ui.heading("Элементы");
                         ui.label(
-                            "Выберите элемент. Стрелки перемещают его; Shift ускоряет движение.",
+                            "Тяните за угол для изменения размера, за круг — для поворота. Стрелки перемещают элемент, Shift ускоряет движение.",
                         );
                         egui::ScrollArea::vertical().max_height(300.0).show_rows(
                             ui,
@@ -1377,30 +1672,28 @@ impl AnimaApp {
                 if let Some(element) = preview { draw_elements(&painter, &[element], origin, scale); }
             }
             if response.clicked() && self.editor_tool == EditorTool::Pencil && let Some(pos) = response.interact_pointer_pos() { asset.elements.push(DrawingElement::Stroke { points: vec![[pos.x-origin.x,pos.y-origin.y]], color: self.editor_color, width: self.editor_width }); modified = true; }
-            if response.clicked() && self.editor_tool == EditorTool::Select && let Some(pos) = response.interact_pointer_pos() { self.editor_selected = pick_element(&asset.elements, pos, origin); }
             if self.editor_tool == EditorTool::Select
                 && let Some(i) = self.editor_selected
                 && let Some(el) = asset.elements.get(i)
             {
-                draw_transform_box(&painter, el, origin);
+                let frame = editor_selection_frame(el, rect);
+                frame.paint(&painter);
+                if response.hovered() && ctx.pointer_hover_pos().and_then(|p| frame.handle(p)).is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if ctx.input(|i| i.pointer.primary_pressed())
+                    && let Some(start) = self.editor_press
+                    && let Some(handle) = frame.handle(start)
+                {
+                    self.editor_transform = Some(EditorTransformGesture {
+                        index: i, original: el.clone(), center: frame.pivot, start, handle,
+                    });
+                    self.begin_transaction();
+                }
             }
-            if response.drag_started()
-                && self.editor_tool == EditorTool::Select
-                && let (Some(i), Some(pos)) = (self.editor_selected, response.interact_pointer_pos())
-                && let Some(el) = asset.elements.get(i)
-                && let Some(mode) = transform_hit(el, origin, pos)
-            {
-                let bounds = transform_box(el, origin);
-                let offset = pos - bounds.center();
-                self.editor_transform = Some(EditorTransformGesture {
-                    index: i,
-                    original: el.clone(),
-                    center: bounds.center(),
-                    start_distance: offset.length().max(1.0),
-                    start_angle: offset.angle(),
-                    mode,
-                });
-                self.begin_transaction();
+            if response.clicked() && self.editor_tool == EditorTool::Select && self.editor_transform.is_none()
+                && let Some(pos) = response.interact_pointer_pos() {
+                self.editor_selected = pick_element(&asset.elements, pos, origin);
             }
             if (response.drag_started() || quick_drag) && self.editor_transform.is_none() {
                 self.editor_start = self.editor_press.or_else(|| ctx.input(|i| i.pointer.press_origin())).or_else(|| response.interact_pointer_pos()); self.editor_stroke.clear(); self.editor_stroke_overflow = false;
@@ -1411,10 +1704,47 @@ impl AnimaApp {
                     if self.editor_tool == EditorTool::Select { self.editor_selected = pick_element(&asset.elements, pos, origin); if self.editor_selected.is_some() { self.begin_transaction(); } }
                 }
             }
-            if response.dragged() || response.drag_stopped() || quick_drag { if self.editor_tool == EditorTool::Pencil { if let Some(pos) = response.interact_pointer_pos().or(release_pos) && self.editor_stroke.last() != Some(&pos) { if self.editor_stroke.len() < self.editor_stroke_budget { self.editor_stroke.push(pos); } else { self.editor_stroke_overflow = true; } } } else if let Some(gesture) = &self.editor_transform && let Some(pos) = response.interact_pointer_pos().or(release_pos) { let offset = pos - gesture.center; let mut transformed = gesture.original.clone(); match gesture.mode { EditorTransformMode::Resize => transform_element(&mut transformed, (offset.length() / gesture.start_distance).clamp(0.05, 100.0), 0.0), EditorTransformMode::Rotate => transform_element(&mut transformed, 1.0, (offset.angle() - gesture.start_angle).to_degrees()), } if asset.elements.get(gesture.index) != Some(&transformed) { asset.elements[gesture.index] = transformed; modified = true; } } else if self.editor_tool == EditorTool::Select && let Some(i) = self.editor_selected { let d = if quick_drag { release_pos.unwrap() - self.editor_start.unwrap() } else { ctx.input(|i| i.pointer.delta()) }; if d != Vec2::ZERO { translate_element(&mut asset.elements[i], d.x, d.y); modified = true; } } }
+            if response.dragged() || response.drag_stopped() || quick_drag {
+                if self.editor_tool == EditorTool::Pencil {
+                    if let Some(pos) = response.interact_pointer_pos().or(release_pos)
+                        && self.editor_stroke.last() != Some(&pos)
+                    {
+                        if self.editor_stroke.len() < self.editor_stroke_budget {
+                            self.editor_stroke.push(pos);
+                        } else {
+                            self.editor_stroke_overflow = true;
+                        }
+                    }
+                } else if let Some(gesture) = &self.editor_transform
+                    && let Some(pos) = response.interact_pointer_pos().or(release_pos)
+                    && let Some(element) = asset.elements.get_mut(gesture.index)
+                {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let transformed = gesture.element_at(pos);
+                    if *element != transformed {
+                        *element = transformed;
+                        modified = true;
+                    }
+                } else if self.editor_tool == EditorTool::Select && let Some(i) = self.editor_selected {
+                    let delta = if quick_drag {
+                        release_pos.unwrap() - self.editor_start.unwrap()
+                    } else {
+                        ctx.input(|i| i.pointer.delta())
+                    };
+                    if delta != Vec2::ZERO {
+                        translate_element(&mut asset.elements[i], delta.x, delta.y);
+                        modified = true;
+                    }
+                }
+            }
             if response.drag_stopped() || quick_drag { if self.editor_tool == EditorTool::Select { self.editor_transform = None; end_editor_transaction = true; }
             if let (Some(start), Some(end)) = (self.editor_start, response.interact_pointer_pos().or(release_pos)) { let local = |p: Pos2| [p.x-origin.x, p.y-origin.y]; match self.editor_tool { EditorTool::Pencil if self.editor_stroke_overflow => { self.message = "Изменение не применено: превышен предел точек. Сохраните работу и уменьшите проект.".into(); }, EditorTool::Pencil if self.editor_stroke.len() > 1 => { asset.elements.push(DrawingElement::Stroke { points: self.editor_stroke.iter().map(|p| local(*p)).collect(), color: self.editor_color, width: self.editor_width }); modified = true; }, EditorTool::Line => { asset.elements.push(DrawingElement::Line { from: local(start), to: local(end), color: self.editor_color, width: self.editor_width }); modified = true; }, EditorTool::Rectangle | EditorTool::Oval if start.x == end.x || start.y == end.y => { self.message = "Изменение не применено: у фигуры должны быть ширина и высота. Для линии выберите инструмент «Линия».".into(); }, EditorTool::Rectangle => { asset.elements.push(DrawingElement::Rect { from: local(start), to: local(end), angle: 0.0, color: self.editor_color, fill: self.editor_fill, width: self.editor_width }); modified = true; }, EditorTool::Oval => { asset.elements.push(DrawingElement::Oval { from: local(start), to: local(end), angle: 0.0, color: self.editor_color, fill: self.editor_fill, width: self.editor_width }); modified = true; }, _ => {} } } self.editor_start = None; self.editor_stroke.clear(); }
-            if released { self.editor_press = None; }
+            if released {
+                self.editor_press = None;
+                if self.editor_transform.take().is_some() {
+                    end_editor_transaction = true;
+                }
+            }
             if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) && let Some(i) = self.editor_selected.take() && i < asset.elements.len() { asset.elements.remove(i); modified = true; }
             if self.editor_tool == EditorTool::Select && !ctx.wants_keyboard_input() && let Some(i) = self.editor_selected && i < asset.elements.len() {
                 let (dx, dy) = ctx.input(|input| {
@@ -1463,6 +1793,10 @@ fn project_size(project: &Project) -> usize {
             .map(|a| {
                 std::mem::size_of::<Asset>()
                     + a.name.len()
+                    + match &a.content {
+                        AssetContent::Image(image) => image.rgba.len(),
+                        _ => 0,
+                    }
                     + a.elements
                         .iter()
                         .map(|e| {
@@ -1496,66 +1830,51 @@ fn element_bounds(element: &DrawingElement, origin: Pos2) -> Rect {
     )
 }
 
-fn transform_box(element: &DrawingElement, origin: Pos2) -> Rect {
-    element_bounds(element, origin).expand(6.0)
+fn editor_selection_frame(element: &DrawingElement, canvas: Rect) -> SelectionFrame {
+    let (bounds, angle) = match element {
+        DrawingElement::Rect {
+            from,
+            to,
+            width,
+            angle,
+            fill,
+            ..
+        }
+        | DrawingElement::Oval {
+            from,
+            to,
+            width,
+            angle,
+            fill,
+            ..
+        } => {
+            let rect = Rect::from_two_pos(Pos2::from(*from), Pos2::from(*to));
+            (
+                if *fill {
+                    rect
+                } else {
+                    rect.expand(*width / 2.0)
+                },
+                *angle,
+            )
+        }
+        _ => (element_bounds(element, Pos2::ZERO), 0.0),
+    };
+    let center = bounds.center();
+    let half = bounds.size() / 2.0;
+    SelectionFrame::new(
+        [-half.x, -half.y, half.x, half.y],
+        Transform {
+            x: center.x,
+            y: center.y,
+            angle,
+            ..Default::default()
+        },
+        canvas,
+        1.0,
+    )
 }
 
-fn transform_hit(
-    element: &DrawingElement,
-    origin: Pos2,
-    position: Pos2,
-) -> Option<EditorTransformMode> {
-    let bounds = transform_box(element, origin);
-    let rotate_handle = Pos2::new(bounds.center().x, bounds.top() - 28.0);
-    if position.distance(rotate_handle) <= 10.0 {
-        return Some(EditorTransformMode::Rotate);
-    }
-    [
-        bounds.left_top(),
-        bounds.right_top(),
-        bounds.right_bottom(),
-        bounds.left_bottom(),
-    ]
-    .into_iter()
-    .any(|handle| position.distance(handle) <= 10.0)
-    .then_some(EditorTransformMode::Resize)
-}
-
-fn draw_transform_box(painter: &egui::Painter, element: &DrawingElement, origin: Pos2) {
-    let bounds = transform_box(element, origin);
-    let color = ui_style::ACCENT;
-    painter.rect_stroke(
-        bounds,
-        0.0,
-        Stroke::new(2.0, color),
-        egui::StrokeKind::Outside,
-    );
-    let rotate_handle = Pos2::new(bounds.center().x, bounds.top() - 28.0);
-    painter.line_segment(
-        [bounds.center_top(), rotate_handle],
-        Stroke::new(1.5, color),
-    );
-    painter.circle_filled(rotate_handle, 6.0, Color32::WHITE);
-    painter.circle_stroke(rotate_handle, 6.0, Stroke::new(2.0, color));
-    for handle in [
-        bounds.left_top(),
-        bounds.right_top(),
-        bounds.right_bottom(),
-        bounds.left_bottom(),
-    ] {
-        painter.rect_filled(
-            Rect::from_center_size(handle, Vec2::splat(9.0)),
-            1.0,
-            Color32::WHITE,
-        );
-        painter.rect_stroke(
-            Rect::from_center_size(handle, Vec2::splat(9.0)),
-            1.0,
-            Stroke::new(2.0, color),
-            egui::StrokeKind::Outside,
-        );
-    }
-}
 fn pick_element(elements: &[DrawingElement], position: Pos2, origin: Pos2) -> Option<usize> {
     let local = [position.x - origin.x, position.y - origin.y];
     elements
@@ -1925,6 +2244,10 @@ impl AnimaApp {
             && !self.export_close_prompt
             && self.recovery_candidates.is_empty()
         {
+            let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+            if !dropped.is_empty() {
+                self.import_images(dropped.into_iter().filter_map(|file| file.path).collect());
+            }
             let (save, save_as, undo, redo, play) = ctx.input(|i| {
                 (
                     shortcut_pressed(i, egui::Key::S, Some(false)),
@@ -1971,6 +2294,7 @@ impl AnimaApp {
                 self.drag_offset = None;
             }
             self.scene_press = None;
+            self.scene_handle_drag = None;
         }
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -2038,6 +2362,15 @@ impl AnimaApp {
                     if ui.button("Открыть").clicked() {
                         self.open();
                         ui.close();
+                    }
+                    if ui.button("Вставить изображение…").clicked() {
+                        ui.close();
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("Изображения PNG и JPEG", &["png", "jpg", "jpeg"])
+                            .pick_files()
+                        {
+                            self.import_images(paths);
+                        }
                     }
                     if ui.button("Сохранить").clicked() {
                         self.save(false);
@@ -2175,6 +2508,7 @@ impl AnimaApp {
                                 );
                                 thumbnail.source = asset.clone();
                             }
+                            let editable = !matches!(asset.content, AssetContent::Image(_));
                             let texture_id = thumbnail.texture.id();
                             let name = asset.name.clone();
                             ui.push_id(id, |ui| {
@@ -2196,7 +2530,7 @@ impl AnimaApp {
                                             {
                                                 self.add_object(id);
                                             }
-                                            if ui.button("Изменить").clicked() {
+                                            if editable && ui.button("Изменить").clicked() {
                                                 self.open_editor(id);
                                             }
                                         });
@@ -2498,7 +2832,9 @@ impl AnimaApp {
             .show(ctx, |ui| {
                 ui.heading("Сцена");
                 ui.weak(if self.project.objects.is_empty() {
-                    "Нажмите «На сцену» под рисунком в левой панели."
+                    "Перетащите PNG или JPEG в окно или нажмите «На сцену» под рисунком."
+                } else if self.selected.is_some() {
+                    "Тяните за угол, чтобы изменить размер, или за круг, чтобы повернуть."
                 } else {
                     "Переместите объект, чтобы задать позу в выбранный момент."
                 });
@@ -2561,6 +2897,48 @@ impl AnimaApp {
                     Stroke::new(1.0, Color32::LIGHT_GRAY),
                     egui::StrokeKind::Inside,
                 );
+                let pressed = ctx.input(|i| i.pointer.primary_pressed());
+                let released = ctx.input(|i| i.pointer.primary_released());
+                let pointer = ctx.input(|i| i.pointer.latest_pos());
+                if let Some(frame) = self.scene_selection_frame(rect, factor) {
+                    if response.hovered() && pointer.and_then(|pos| frame.handle(pos)).is_some() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    if pressed
+                        && (response.is_pointer_button_down_on() || response.clicked())
+                        && let Some(start) = ctx.input(|i| i.pointer.press_origin())
+                        && let Some(handle) = frame.handle(start)
+                        && let Some(object) = self.selected_object()
+                    {
+                        self.scene_handle_drag = Some(SceneHandleDrag {
+                            object: object.id,
+                            start,
+                            pivot: frame.pivot,
+                            initial: state_at(object, self.time),
+                            handle,
+                        });
+                        self.playing = false;
+                        self.begin_transaction();
+                    }
+                }
+                if let Some(drag) = self.scene_handle_drag {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if let Some(end) = pointer
+                        && let Some(object) = self.selected_object()
+                        && object.id == drag.object
+                    {
+                        let next = drag.transform(end, factor);
+                        if state_at(object, self.time) != next {
+                            self.upsert_pose(drag.object, next);
+                        }
+                    }
+                    if released || !ctx.input(|i| i.pointer.primary_down()) {
+                        self.scene_handle_drag = None;
+                        self.finish_transaction();
+                    }
+                    self.paint_scene_selection(&painter, rect, factor);
+                    return;
+                }
                 let to_scene = |pos: Pos2| (pos - rect.center()) / factor;
                 let hit = |pos: Pos2| {
                     let p = to_scene(pos);
@@ -2582,8 +2960,7 @@ impl AnimaApp {
                 {
                     self.scene_press = ctx.input(|i| i.pointer.press_origin());
                 }
-                let released = ctx.input(|i| i.pointer.primary_released());
-                let release_pos = ctx.input(|i| i.pointer.latest_pos());
+                let release_pos = pointer;
                 let quick_drag = released
                     && self.drag_offset.is_none()
                     && self
@@ -2657,24 +3034,7 @@ impl AnimaApp {
                 if released {
                     self.scene_press = None;
                 }
-                if let Some(object) = self.selected_object()
-                    && let Some(b) = self.project.asset(object.asset_id).and_then(scene::bounds)
-                {
-                    let tr = state_at(object, self.time);
-                    let (sin, cos) = scene::rotation_sin_cos(tr.angle);
-                    let corners =
-                        [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]].map(|p| {
-                            rect.center()
-                                + Vec2::new(
-                                    tr.x + tr.scale * (cos * p[0] - sin * p[1]),
-                                    tr.y + tr.scale * (sin * p[0] + cos * p[1]),
-                                ) * factor
-                        });
-                    painter.add(egui::Shape::closed_line(
-                        corners.to_vec(),
-                        Stroke::new(2.0, ui_style::ACCENT),
-                    ));
-                }
+                self.paint_scene_selection(&painter, rect, factor);
             });
         self.confirmation_ui(ctx);
         if self.close_ready && !self.close_sent {
@@ -3661,6 +4021,43 @@ mod editor_tests {
         }
     }
     #[test]
+    fn file_menu_exposes_image_import() {
+        let mut app = AnimaApp::with_recovery(Err("test".into()));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut frame = |events| ctx.run(input(events), |ctx| app.update_ui(ctx));
+        frame(vec![]);
+        let nodes = frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        let menu = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Файл"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let pos = Pos2::new(
+            ((menu.x0 + menu.x1) / 2.) as f32,
+            ((menu.y0 + menu.y1) / 2.) as f32,
+        );
+        frame(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
+        frame(vec![pointer(pos, false)]);
+        let nodes = frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Вставить изображение…"))
+        );
+    }
+
+    #[test]
     fn editor_tools_expose_selection_and_accept_keyboard_activation() {
         let mut app = AnimaApp::with_recovery(Err("test".into()));
         let asset = app.project.assets[0].id;
@@ -4271,6 +4668,146 @@ mod editor_tests {
         }
     }
     #[test]
+    fn all_asset_types_support_corner_resize_and_rotation_on_scene() {
+        for content in [
+            AssetContent::Builtin,
+            AssetContent::Drawing,
+            AssetContent::Image(
+                crate::model::Raster {
+                    width: 100,
+                    height: 60,
+                    rgba: vec![255; 100 * 60 * 4],
+                }
+                .into(),
+            ),
+        ] {
+            for rotate in [false, true] {
+                let mut app = AnimaApp::with_recovery(Err("test".into()));
+                let asset = &mut app.project.assets[0];
+                asset.content = content.clone();
+                if asset.content == AssetContent::Drawing {
+                    asset.elements.push(DrawingElement::Stroke {
+                        points: vec![[-20., 5.], [35., 15.], [50., 40.]],
+                        color: [255; 4],
+                        width: 4.,
+                    });
+                }
+                let id = asset.id;
+                app.add_object(id);
+                app.project.objects[0].poses[0].transform.angle = 30.;
+                app.time = 2.;
+                let before = app.project.clone();
+                let ctx = egui::Context::default();
+                let _ = ctx.run(input(vec![]), |ctx| app.update_ui(ctx));
+                let output = ctx.run(input(vec![]), |ctx| app.update_ui(ctx));
+                let texture = app.scene_texture.as_ref().unwrap().id();
+                let rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Mesh(m) if m.texture_id == texture => Some(m.calc_bounds()),
+                        _ => None,
+                    })
+                    .unwrap();
+                let factor = rect.width() / scene::WIDTH;
+                let frame = app.scene_selection_frame(rect, factor).unwrap();
+                let (start, end) = if rotate {
+                    let delta = frame.rotation - frame.pivot;
+                    (frame.rotation, frame.pivot + Vec2::new(-delta.y, delta.x))
+                } else {
+                    (
+                        frame.corners[2],
+                        frame.corners[0] + (frame.corners[2] - frame.corners[0]) * 1.5,
+                    )
+                };
+                let _ = ctx.run(
+                    input(vec![egui::Event::PointerMoved(start), pointer(start, true)]),
+                    |ctx| app.update_ui(ctx),
+                );
+                let _ = ctx.run(
+                    input(vec![egui::Event::PointerMoved(start.lerp(end, 0.5))]),
+                    |ctx| app.update_ui(ctx),
+                );
+                let _ = ctx.run(
+                    input(vec![egui::Event::PointerMoved(end), pointer(end, false)]),
+                    |ctx| app.update_ui(ctx),
+                );
+                let pose = app.project.objects[0].poses.last().unwrap();
+                assert_eq!(pose.time, 2.);
+                if rotate {
+                    assert!((pose.transform.angle - 120.).abs() < 0.01);
+                    assert_eq!(
+                        (pose.transform.x, pose.transform.y, pose.transform.scale),
+                        (0., 0., 1.)
+                    );
+                } else {
+                    assert!((pose.transform.scale - 1.5).abs() < 0.001);
+                    let after = app.scene_selection_frame(rect, factor).unwrap();
+                    assert!(after.corners[0].distance(frame.corners[0]) < 0.01);
+                }
+                let changed = app.project.clone();
+                app.undo();
+                assert!(app.project == before);
+                app.redo();
+                assert!(app.project == changed);
+            }
+        }
+    }
+    #[test]
+    fn clicking_object_shows_its_pose_path_and_clicking_background_hides_it() {
+        let mut app = AnimaApp::with_recovery(Err("test".into()));
+        app.add_object(app.project.assets[0].id);
+        let object = &mut app.project.objects[0];
+        for (time, x, y) in [(1., 80., -40.), (2., -60., 45.)] {
+            object.poses.push(Pose {
+                time,
+                transform: Transform {
+                    x,
+                    y,
+                    ..Default::default()
+                },
+                linear: false,
+            });
+        }
+        app.selected = None;
+        let ctx = egui::Context::default();
+        let mut frame = |events| ctx.run(input(events), |ctx| app.update_ui(ctx));
+        let _ = frame(vec![]);
+        let output = frame(vec![]);
+        let canvas = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(mesh) if mesh.calc_bounds().width() > 150. => {
+                    Some(mesh.calc_bounds())
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .unwrap();
+        let center = canvas.center();
+        let factor = canvas.width() / scene::WIDTH;
+        let expected = [
+            center,
+            center + Vec2::new(80., -40.) * factor,
+            center + Vec2::new(-60., 45.) * factor,
+        ];
+        let visible = |out: &egui::FullOutput| {
+            out.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Path(p) if !p.closed && p.points == expected),
+            )
+        };
+        assert!(!visible(&output));
+        for (pos, selected) in [
+            (center, true),
+            (canvas.left_top() + Vec2::splat(10.), false),
+        ] {
+            let _ = frame(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
+            assert_eq!(visible(&frame(vec![pointer(pos, false)])), selected);
+        }
+    }
+
+    #[test]
     fn scene_fast_drag_uses_press_position_and_undoes_in_one_step() {
         let mut app = AnimaApp::with_recovery(Err("test".into()));
         app.add_object(app.project.assets[0].id);
@@ -4394,21 +4931,72 @@ mod editor_tests {
         assert_eq!(angle, 90.0);
     }
     #[test]
+    fn drawing_editor_corner_drag_keeps_opposite_corner_fixed_and_is_undoable() {
+        let mut app = AnimaApp::with_recovery(Err("test".into()));
+        let asset = &mut app.project.assets[0];
+        let id = asset.id;
+        asset.content = AssetContent::Drawing;
+        asset.elements = vec![DrawingElement::Rect {
+            from: [-40., -20.],
+            to: [40., 20.],
+            angle: 30.,
+            color: [255; 4],
+            fill: false,
+            width: 4.,
+        }];
+        app.editor_tool = EditorTool::Select;
+        app.editor_selected = Some(0);
+        let original = app.project.clone();
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let output = ctx.run(input(vec![]), |ctx| app.editor_ui(ctx, id, &mut open));
+        let canvas = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(shape)
+                    if shape.stroke.color == Color32::LIGHT_GRAY
+                        && shape.rect.width() > 100.
+                        && shape.rect.height() > 100. =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let frame = editor_selection_frame(&app.project.assets[0].elements[0], canvas);
+        let start = frame.corners[1];
+        let fixed = frame.corners[3];
+        let end = fixed + (start - fixed) * 1.5;
+        for events in [
+            vec![egui::Event::PointerMoved(start), pointer(start, true)],
+            vec![egui::Event::PointerMoved(start.lerp(end, 0.5))],
+            vec![egui::Event::PointerMoved(end), pointer(end, false)],
+        ] {
+            let _ = ctx.run(input(events), |ctx| app.editor_ui(ctx, id, &mut open));
+        }
+        let frame = editor_selection_frame(&app.project.assets[0].elements[0], canvas);
+        assert!(frame.corners[3].distance(fixed) < 0.01);
+        assert!(frame.corners[1].distance(end) < 0.01);
+        assert_eq!(app.editor_selected, Some(0));
+        let changed = app.project.clone();
+        app.undo();
+        assert!(original == app.project);
+        app.redo();
+        assert!(changed == app.project);
+    }
+    #[test]
     fn transform_handles_identify_resize_and_rotation() {
         let element = rect(true, [0, 0, 0, 255]);
-        let origin = Pos2::ZERO;
-        let bounds = transform_box(&element, origin);
+        let canvas = Rect::from_center_size(Pos2::ZERO, Vec2::splat(4000.0));
+        let frame = editor_selection_frame(&element, canvas);
         assert!(matches!(
-            transform_hit(&element, origin, bounds.left_top()),
-            Some(EditorTransformMode::Resize)
+            frame.handle(frame.corners[0]),
+            Some(TransformHandle::Resize { .. })
         ));
         assert!(matches!(
-            transform_hit(
-                &element,
-                origin,
-                Pos2::new(bounds.center().x, bounds.top() - 28.0)
-            ),
-            Some(EditorTransformMode::Rotate)
+            frame.handle(frame.rotation),
+            Some(TransformHandle::Rotate)
         ));
     }
     #[test]
@@ -4804,6 +5392,99 @@ mod history_tests {
     fn app() -> AnimaApp {
         AnimaApp::with_recovery(Err("disabled for test".into()))
     }
+    #[test]
+    fn imported_images_render_after_reopening_without_source_files() {
+        for ext in ["png", "jpg", "jpeg"] {
+            let mut app = app();
+            let original = app.project.clone();
+            let file = std::env::temp_dir().join(format!("{}.{ext}", Uuid::new_v4()));
+            let project_file = file.with_extension("animapro");
+            let red = image::Rgb([255u8, 0, 0]);
+            if ext == "png" {
+                let mut img = image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 0, 0, 255]));
+                img.put_pixel(0, 0, image::Rgba([0; 4]));
+                img.save(&file).unwrap();
+            } else {
+                image::RgbImage::from_pixel(20, 10, red)
+                    .save(&file)
+                    .unwrap();
+            }
+            app.import_images(vec![file.clone()]);
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(app.project.objects.len(), 1);
+            assert_eq!(app.selected, Some(app.project.objects[0].id));
+            app.undo();
+            assert!(app.project == original);
+            app.redo();
+            storage::write_project(&project_file, &app.project).unwrap();
+            let reopened = storage::read_project(&project_file).unwrap();
+            std::fs::remove_file(project_file).unwrap();
+            assert!(reopened == app.project);
+            let asset = reopened.asset(reopened.objects[0].asset_id).unwrap();
+            assert_eq!(scene::bounds(asset), Some([-10., -5., 10., 5.]));
+            assert_eq!(scene::contains(asset, [-9.5, -4.5], 0.), ext != "png");
+            let frame = export_frame(&reopened, 0.0);
+            let center = (360 * 1280 + 640) * 4;
+            assert!(frame[center] > 245 && frame[center + 1] < 10);
+            if ext == "png" {
+                let corner = (350 * 1280 + 620) * 4;
+                assert!(frame[corner + 1] > 200);
+            }
+            let thumbnail = scene::thumbnail(asset);
+            assert!(thumbnail[(48 * 96 + 48) * 4 + 1] < 10);
+        }
+    }
+
+    #[test]
+    fn dropping_multiple_files_creates_independent_drawings_in_one_undo_step() {
+        let mut app = app();
+        let before = app.project.clone();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let png = dir.join("photo.png");
+        let jpg = dir.join("photo.jpg");
+        let missing = dir.join("missing.png");
+        for path in [&png, &jpg] {
+            image::RgbImage::new(6, 8).save(path).unwrap();
+        }
+        let input = egui::RawInput {
+            dropped_files: [png, missing, jpg]
+                .map(|path| egui::DroppedFile {
+                    path: Some(path),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.update_ui(ctx));
+        let _ = ctx.run(Default::default(), |ctx| app.update_ui(ctx));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(app.project.assets.len(), before.assets.len() + 2);
+        let objects = &app.project.objects;
+        assert_eq!(objects.len(), 2);
+        assert_ne!(objects[0].asset_id, objects[1].asset_id);
+        assert_ne!(objects[0].id, objects[1].id);
+        assert!(objects[0].poses[0].transform != objects[1].poses[0].transform);
+        assert!(app.message.contains("missing.png"));
+        app.undo();
+        assert!(app.project == before);
+        app.redo();
+        assert_eq!(app.project.objects.len(), 2);
+    }
+
+    #[test]
+    fn invalid_image_preserves_project_and_history() {
+        let mut app = app();
+        let original = app.project.clone();
+        let path = std::env::temp_dir().join(format!("{}.png", Uuid::new_v4()));
+        std::fs::write(&path, b"broken").unwrap();
+        app.import_images(vec![path.clone()]);
+        std::fs::remove_file(path).unwrap();
+        assert!(app.project == original && app.undo.is_empty());
+        assert!(app.message.contains("Не удалось вставить изображение"));
+    }
+
     #[test]
     fn one_drag_is_one_undo_and_redo_restores_saved_state() {
         let mut app = app();

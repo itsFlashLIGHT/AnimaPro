@@ -63,7 +63,14 @@ pub(super) fn validate(project: &Project) -> Result<(), ValidationError> {
         if !assets.insert(asset.id) {
             return Err(ValidationError::DuplicateAsset);
         }
-        if asset.content == AssetContent::Builtin && !asset.elements.is_empty() {
+        if let AssetContent::Image(image) = &asset.content
+            && (!(1..=1280).contains(&image.width)
+                || !(1..=720).contains(&image.height)
+                || image.rgba.len() != (image.width * image.height * 4) as usize)
+        {
+            return Err(ValidationError::Geometry);
+        }
+        if asset.content != AssetContent::Drawing && !asset.elements.is_empty() {
             return Err(ValidationError::BuiltinElements);
         }
         elements = elements.saturating_add(asset.elements.len());

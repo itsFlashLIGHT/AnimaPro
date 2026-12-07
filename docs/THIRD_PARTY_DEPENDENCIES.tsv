@@ -1,5 +1,5 @@
 # Rust dependencies from Cargo.lock
-# Cargo.lock SHA-256: 425ad120d97a385be95fe5dd961cc49bfd6e5e14449b084a4d2a230a4302c04d
+# Cargo.lock SHA-256: 2d64eb45ec9fa01978f9e7efb2b938eeb4d0a3eb051b3f694e9c709dfcc0b4b2
 # Includes all resolved platforms and build dependencies; license strings come from package manifests.
 # Name	Version	Declared license	Repository
 ab_glyph	0.2.32	Apache-2.0	https://github.com/alexheretic/ab-glyph

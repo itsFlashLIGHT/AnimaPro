@@ -25,6 +25,7 @@ struct PreparedElement {
     width: f32,
 }
 struct PreparedAsset {
+    bitmap: Option<Pixmap>,
     source: Asset,
     elements: Vec<PreparedElement>,
 }
@@ -81,6 +82,9 @@ impl Renderer {
                 (WIDTH / 2.0 + t.x) * self.scale as f32,
                 (HEIGHT / 2.0 + t.y) * self.scale as f32,
             );
+            if let (AssetContent::Image(image), Some(bitmap)) = (&asset.content, &entry.bitmap) {
+                draw_bitmap(&mut self.image, bitmap, matrix, image.scene_scale());
+            }
             for element in &entry.elements {
                 let mut paint = Paint::default();
                 paint.set_color_rgba8(
@@ -109,6 +113,18 @@ impl Renderer {
 #[cfg(test)]
 pub fn render(project: &Project, time: f32, scale: u32) -> Vec<u8> {
     Renderer::new(scale).render(project, time).to_vec()
+}
+
+fn draw_bitmap(target: &mut Pixmap, bitmap: &Pixmap, matrix: Matrix, scale: f32) {
+    let transform = matrix.pre_scale(scale, scale).pre_translate(
+        -(bitmap.width() as f32) / 2.0,
+        -(bitmap.height() as f32) / 2.0,
+    );
+    let paint = tiny_skia::PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bilinear,
+        ..Default::default()
+    };
+    target.draw_pixmap(0, 0, bitmap.as_ref(), &paint, transform, None);
 }
 
 fn prepare(asset: &Asset) -> PreparedAsset {
@@ -232,6 +248,21 @@ fn prepare(asset: &Asset) -> PreparedAsset {
         }
     }
     PreparedAsset {
+        bitmap: if let AssetContent::Image(image) = &asset.content {
+            Pixmap::new(image.width, image.height).map(|mut bitmap| {
+                for (dest, rgba) in bitmap
+                    .pixels_mut()
+                    .iter_mut()
+                    .zip(image.rgba.chunks_exact(4))
+                {
+                    *dest = tiny_skia::ColorU8::from_rgba(rgba[0], rgba[1], rgba[2], rgba[3])
+                        .premultiply();
+                }
+                bitmap
+            })
+        } else {
+            None
+        },
         source: asset.clone(),
         elements,
     }
@@ -243,6 +274,16 @@ pub(crate) fn thumbnail(asset: &Asset) -> Vec<u8> {
     let prepared = prepare(asset);
     let mut image = Pixmap::new(SIZE, SIZE).expect("valid thumbnail dimensions");
     image.fill(Color::from_rgba8(250, 250, 252, 255));
+    if let Some(bitmap) = &prepared.bitmap {
+        let scale = 80.0 / bitmap.width().max(bitmap.height()) as f32;
+        draw_bitmap(
+            &mut image,
+            bitmap,
+            Matrix::from_translate(48.0, 48.0),
+            scale,
+        );
+        return image.data().to_vec();
+    }
     let mut bounds: Option<[f64; 4]> = None;
     for element in &prepared.elements {
         let rect = element.path.bounds();
@@ -364,6 +405,11 @@ pub fn element_bounds(element: &DrawingElement) -> Option<[f32; 4]> {
 
 /// Local-space bounds, expanded by stroke width.
 pub fn bounds(asset: &Asset) -> Option<[f32; 4]> {
+    if let AssetContent::Image(image) = &asset.content {
+        let w = image.width as f32 * image.scene_scale() / 2.0;
+        let h = image.height as f32 * image.scene_scale() / 2.0;
+        return Some([-w, -h, w, h]);
+    }
     if asset.content == AssetContent::Builtin {
         return Some([-35.0, -35.0, 35.0, 35.0]);
     }
@@ -428,6 +474,15 @@ fn ellipse_hit(p: [f32; 2], from: [f32; 2], to: [f32; 2], fill: bool, radius: f3
 }
 /// Hit-test actual drawing geometry in object-local coordinates, with a screen-derived tolerance.
 pub fn contains(asset: &Asset, p: [f32; 2], tolerance: f32) -> bool {
+    if let AssetContent::Image(image) = &asset.content {
+        let x = (p[0] / image.scene_scale() + image.width as f32 / 2.0).floor();
+        let y = (p[1] / image.scene_scale() + image.height as f32 / 2.0).floor();
+        return x >= 0.0
+            && y >= 0.0
+            && x < image.width as f32
+            && y < image.height as f32
+            && image.rgba[((y as u32 * image.width + x as u32) * 4 + 3) as usize] != 0;
+    }
     if asset.content == AssetContent::Builtin {
         if asset.color[3] == 0 {
             return false;

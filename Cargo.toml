@@ -1,13 +1,15 @@
 [package]
 name = "animapro"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+hex = { version = "0.4", features = ["serde"] }
 eframe = "0.33"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 rfd = "0.15"
