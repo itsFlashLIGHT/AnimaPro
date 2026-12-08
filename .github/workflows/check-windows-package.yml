@@ -12,6 +12,14 @@ jobs:
   verify:
     runs-on: windows-latest
     steps:
+      - name: Install software OpenGL for the hosted runner
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-mesa
+      - name: Locate runner graphics driver
+        shell: msys2 {0}
+        run: echo "MESA_BIN=$(cygpath -w /ucrt64/bin)" >> "$GITHUB_ENV"
       - name: Download and run the packaged application and encoder
         shell: pwsh
         env:
@@ -29,12 +37,18 @@ jobs:
           [IO.File]::WriteAllBytes("$pwd/frame.rgba", $frame)
           & $encoder -v error -f rawvideo -pix_fmt rgba -s 128x72 -r 24 -i frame.rgba -c:v libx264 -pix_fmt yuv420p test.mp4
           if ($LASTEXITCODE -ne 0 -or (Get-Item test.mp4).Length -lt 100) { throw 'Packaged encoder failed' }
+          Copy-Item "$env:MESA_BIN/opengl32.dll" $exe.DirectoryName
+          $env:PATH = "$env:MESA_BIN;$env:PATH"
+          $env:GALLIUM_DRIVER = 'llvmpipe'
           $app = Start-Process $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru
           try {
             if (!$app.WaitForInputIdle(30000)) { throw 'Application did not initialize' }
-            Start-Sleep -Seconds 2
-            $app.Refresh()
-            if ($app.HasExited -or !$app.Responding -or !$app.MainWindowHandle) { throw 'Application window failed to open' }
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+            } while (!$app.HasExited -and $app.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline)
+            if ($app.HasExited -or !$app.Responding -or !$app.MainWindowHandle) { throw "Application window failed to open (exited=$($app.HasExited), code=$($app.ExitCode), handle=$($app.MainWindowHandle))" }
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
