@@ -48,7 +48,10 @@ jobs:
               Start-Sleep -Milliseconds 500
               $app.Refresh()
             } while (!$app.HasExited -and $app.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline)
-            if ($app.HasExited -or !$app.Responding -or !$app.MainWindowHandle) { throw "Application window failed to open (exited=$($app.HasExited), code=$($app.ExitCode), handle=$($app.MainWindowHandle))" }
+            if ($app.HasExited -or !$app.Responding -or $app.MainWindowTitle -ne 'AnimaPro') {
+              $exitCode = if ($app.HasExited) { $app.ExitCode }
+              throw "Editor window failed to open (exited=$($app.HasExited), code=$exitCode, title=$($app.MainWindowTitle))"
+            }
           } finally {
             if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }

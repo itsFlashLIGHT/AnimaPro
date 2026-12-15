@@ -8,10 +8,8 @@
 
 ## Скачать AnimaPro
 
-[Релиз AnimaPro 0.2.0](https://github.com/itsFlashLIGHT/AnimaPro/releases/tag/v0.2.0)
-
-- [Скачать для macOS, Apple Silicon и Intel](https://github.com/itsFlashLIGHT/AnimaPro/releases/download/v0.2.0/AnimaPro-0.2.0-macOS-universal.zip). Распакуйте архив и откройте `AnimaPro.app`.
-- [Скачать для Windows x64](https://github.com/itsFlashLIGHT/AnimaPro/releases/download/v0.2.0/AnimaPro-0.2.0-Windows-x64.zip). Распакуйте всю папку и запустите `AnimaPro.exe`.
+- [Скачать 0.2.0 для macOS, Apple Silicon и Intel](https://github.com/itsFlashLIGHT/AnimaPro/releases/download/v0.2.0/AnimaPro-0.2.0-macOS-universal.zip). Распакуйте архив и откройте `AnimaPro.app`.
+- [Скачать 0.2.1 для Windows x64](https://github.com/itsFlashLIGHT/AnimaPro/releases/download/v0.2.1/AnimaPro-0.2.1-Windows-x64.zip). Распакуйте всю папку и запустите `AnimaPro.exe`.
 
 Оба архива включают FFmpeg для экспорта видео.
 
